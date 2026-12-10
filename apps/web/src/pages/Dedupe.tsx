@@ -47,6 +47,21 @@ export function Dedupe() {
     [result.groups, chosen, byId],
   );
 
+  /** 出现在任何查重分组里的 id —— 剩下的就是「不重复」 */
+  const duplicateIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const group of result.groups) {
+      set.add(group.keep);
+      for (const id of group.drop) set.add(id);
+    }
+    return set;
+  }, [result.groups]);
+
+  const uniqueItems = useMemo(
+    () => items.filter((it) => !duplicateIds.has(it.id)),
+    [items, duplicateIds],
+  );
+
   const certain = groups.filter((g) => isAutoDropLevel(g.level));
   const ocrCollisions = groups.filter((g) => g.level === 'ocr-invoice-no');
   const conflicts = groups.filter((g) => g.level === 'invoice-no-conflict');
@@ -76,6 +91,17 @@ export function Dedupe() {
   const keepAll = (ids: string[]): void => {
     dispatch({ type: 'skip/many', ids, skip: false });
   };
+
+  /**
+   * 批量按钮作用于**全部已导入发票**（含不重复的）。
+   *
+   * 「全部保留」走 `dedupe/undo`：它同时把 `dedupeUndone` 置上，
+   * 之后人工校正某张票不会再被自动去重重新跳过 —— 那正是「我都要打」的意思。
+   */
+  const allIds = useMemo(() => items.map((it) => it.id), [items]);
+  const keepEveryItem = (): void => dispatch({ type: 'dedupe/undo' });
+  const skipEveryItem = (): void => dispatch({ type: 'skip/many', ids: allIds, skip: true });
+  const reimburseEveryItem = (): void => dispatch({ type: 'reimbursed', ids: allIds });
 
   if (items.length === 0) {
     return (
@@ -443,19 +469,52 @@ export function Dedupe() {
         )}
           </>
         )}
+
+        {uniqueItems.length > 0 && (
+          <section className="card">
+            <h2>
+              不重复
+              <span className="count">{uniqueItems.length} 张</span>
+            </h2>
+            <p className="muted">
+              这些票没有出现在任何重复分组里，会全部打印。此处只做展示，不提供操作按钮。
+            </p>
+            <ul className="dupe-list">
+              {uniqueItems.map((item) => (
+                <li key={item.id}>
+                  <span className="dupe-name">{item.invoice.fileName}</span>
+                  <span className="dupe-meta">
+                    {item.invoice.sellerName ?? '未识别销售方'} ·{' '}
+                    {money(invoiceTotal(item.invoice))} · {item.invoice.issueDate ?? '无日期'}
+                  </span>
+                  <span className="spacer" />
+                  <span className={skipped.has(item.id) ? 'chip' : 'chip chip-special'}>
+                    {skipped.has(item.id) ? '打印时跳过' : '会打印'}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
       </div>
 
       <div className="page-foot">
+        <button type="button" className="btn" onClick={keepEveryItem} disabled={items.length === 0}>
+          全部保留
+        </button>
+        <button type="button" className="btn" onClick={skipEveryItem} disabled={items.length === 0}>
+          全部跳过
+        </button>
         <button
           type="button"
           className="btn"
-          onClick={() => dispatch({ type: 'dedupe/undo' })}
-          disabled={skippedCount === 0}
+          onClick={reimburseEveryItem}
+          disabled={items.length === 0}
         >
-          全部保留（清空跳过）
+          全部标记已报销
         </button>
         <span className="spacer" />
-        <span className="muted">跳过只是不打印，文件与列表项都还在。</span>
+        <span className="muted">批量作用于全部 {items.length} 张。跳过只是不打印，文件与列表项都还在。</span>
       </div>
     </div>
   );
