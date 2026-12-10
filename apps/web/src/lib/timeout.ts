@@ -34,6 +34,15 @@ export async function withTimeout<T>(
 
 /** 二维码解码上限。正常票 1 秒内就出结果。 */
 export const QR_TIMEOUT_MS = 15_000;
+/**
+ * **加载** OCR 引擎与模型的上限。
+ *
+ * 这一段是「一次性下载」，耗时取决于网速而不是算法：20 MB 模型在国内直连
+ * GitHub Pages 时可能要几分钟（单连接实测 20–30 KB/s）。给它 120 秒就是把
+ * 「下载没跑完」误判成「识别失败」，整批扫描件会全空 —— 线上踩过。
+ * 识别本身仍然只给 `OCR_TIMEOUT_MS`。
+ */
+export const OCR_LOAD_TIMEOUT_MS = 10 * 60_000;
 /** 一张票的 OCR 上限（含加载模型与渲染；正常单页 3–10 秒）。 */
 export const OCR_TIMEOUT_MS = 120_000;
 /** 白边探测上限。它只渲染 72 dpi 的小图，正常几百毫秒。 */

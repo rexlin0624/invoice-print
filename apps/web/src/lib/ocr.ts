@@ -21,6 +21,7 @@
 import type { OcrPageInput } from '@invoice-tool/core';
 import type { createWorker } from 'tesseract.js';
 
+import { downloadModel, hasModelCache, writeModelCache } from './ocrModel';
 import { ocrAssetResponseIsUsable } from './ocrNotice';
 import { renderPage, resultBytes } from './render/client';
 
@@ -82,6 +83,34 @@ export async function ocrAssetsReady(): Promise<boolean> {
   }
 }
 
+/**
+ * 把模型先放进 tesseract 自己的缓存里，省掉它那次单连接下载。
+ *
+ * 背景见 `ocrModel.ts`：GitHub Pages 按**连接**限速，单连接拉 20 MB 要十几分钟。
+ * 缓存写好后 tesseract 的 `readCache` 直接命中，**不会再发那个请求**。
+ * 任何一步失败都只是记录一下，退回 tesseract 自带的下载（慢，但不会更差）。
+ */
+async function ensureModelCached(onProgress?: (p: OcrProgress) => void): Promise<void> {
+  try {
+    if (await hasModelCache()) return;
+  } catch {
+    // 读缓存失败（隐私模式 / 旧库结构）当成没有，继续走下载
+  }
+
+  try {
+    const data = await downloadModel(`${LANG_PATH}${LANG}.traineddata.gz`, (p) => {
+      onProgress?.({
+        phase: 'language',
+        progress: p.progress,
+        label: `正在下载中文模型（首次约 20 MB，${Math.round(p.progress * 100)}%）`,
+      });
+    });
+    await writeModelCache(data).catch(() => undefined);
+  } catch (err) {
+    console.warn('[ocr] 分片下载模型失败，改走 tesseract 自带下载：', err);
+  }
+}
+
 async function getWorker(onProgress?: (p: OcrProgress) => void): Promise<OcrWorker> {
   if (worker) {
     resetIdle();
@@ -89,6 +118,7 @@ async function getWorker(onProgress?: (p: OcrProgress) => void): Promise<OcrWork
   }
   workerPending ??= (async () => {
     const { createWorker } = await import('tesseract.js');
+    await ensureModelCached(onProgress);
     return createWorker(LANG, undefined, {
       workerPath: WORKER_URL,
       corePath: CORE_FILE,
@@ -111,6 +141,18 @@ async function getWorker(onProgress?: (p: OcrProgress) => void): Promise<OcrWork
   }
   resetIdle();
   return worker;
+}
+
+/**
+ * 预先把引擎与模型准备到位。
+ *
+ * 为什么要拆出来：下载 20 MB 模型的时间取决于网速，跟「识别一张票」完全不是一回事。
+ * 两者挤在同一个 120 秒超时里，慢网下必然把整批 OCR 判死 —— 而它其实只是还在下载。
+ */
+export async function warmUpOcr(onProgress?: (p: OcrProgress) => void): Promise<true> {
+  await getWorker(onProgress);
+  // 返回 true 而不是 void：`withTimeout` 用 undefined 表示超时，void 分不开这两种情况
+  return true;
 }
 
 function resetIdle(): void {

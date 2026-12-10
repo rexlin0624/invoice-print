@@ -16,7 +16,7 @@ import {
 
 import type { Box } from './box';
 import { sha256Hex } from './sha256';
-import { OCR_TIMEOUT_MS, QR_TIMEOUT_MS, withTimeout } from './timeout';
+import { OCR_LOAD_TIMEOUT_MS, OCR_TIMEOUT_MS, QR_TIMEOUT_MS, withTimeout } from './timeout';
 
 /** 一张票在应用里需要的一切（内核的 Invoice + 外壳持有的原始字节） */
 export interface IntakeItem {
@@ -153,7 +153,7 @@ async function runOcr(
   onNote?: (note: string | undefined) => void,
 ): Promise<OcrPageInput[] | undefined> {
   try {
-    const { ocrAssetsReady, recognizeImage, recognizePdfPages } = await import('./ocr');
+    const { ocrAssetsReady, warmUpOcr, recognizeImage, recognizePdfPages } = await import('./ocr');
 
     if (!(await ocrAssetsReady())) {
       outcome.invoice.issues.push({
@@ -175,10 +175,19 @@ async function runOcr(
         code: 'ocr-timeout',
         level: 'info',
         message:
-          '本机 OCR 没能在合理时间内给出结果，已跳过（窗口切到后台时浏览器会限流渲染，切到前台重试通常就好）。',
+          '本机 OCR 没能在合理时间内给出结果，已跳过（首次使用要下载约 20 MB 中文模型，网速慢时会比较久；模型会缓存在本地，下次就快了）。',
       });
       return undefined;
     };
+
+    // 加载引擎与模型是**一次性下载**，跟识别一张票的耗时不是一回事：
+    // 挤在 120 秒里会让慢网直接判死（线上踩过）。所以先单独等它。
+    const engine = await withTimeout(
+      warmUpOcr((p) => report(p.label)),
+      OCR_LOAD_TIMEOUT_MS,
+      'OCR 引擎加载（含下载中文模型）',
+    );
+    if (engine === undefined) return giveUp();
 
     if (format === 'image') {
       const page = await withTimeout(
