@@ -7,6 +7,9 @@ dist-ssr/
 coverage/
 .vscode/
 
+# 本地工作记忆（会话笔记，不是产品的一部分）
+.workbuddy-ai/
+
 # Rust（桌面端，M4）
 target/
 
