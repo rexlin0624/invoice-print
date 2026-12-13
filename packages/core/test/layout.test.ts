@@ -4,8 +4,10 @@ import type { LayoutItem } from '../src/layout/index';
 import {
   A4,
   DEFAULT_LAYOUT_SETTINGS,
+  MAX_COPIES,
   buildLayout,
   chooseOrientation,
+  clampCopies,
   mm,
   normalizeLayoutSettings,
 } from '../src/layout/index';
@@ -245,5 +247,38 @@ describe('设置收敛（脏 localStorage 不能进排版）', () => {
   it('偏移保留一位小数并夹到 ±20mm', () => {
     expect(normalizeLayoutSettings({ offsetXMm: 1.234 }).offsetXMm).toBe(1.2);
     expect(normalizeLayoutSettings({ offsetYMm: -50 }).offsetYMm).toBe(-20);
+  });
+});
+
+/**
+ * 打印份数：**整版打几份**，不是「每张票重复几次」。
+ * 份数不参与几何 —— 它只在合成 PDF 时把整份页面重复一遍。
+ */
+describe('打印份数', () => {
+  it('默认 1 份', () => {
+    expect(DEFAULT_LAYOUT_SETTINGS.copies).toBe(1);
+  });
+
+  it('归一化：脏值一律夹回合法范围，绝不允许 0 份或负数', () => {
+    expect(clampCopies(undefined)).toBe(1);
+    expect(clampCopies(null)).toBe(1);
+    expect(clampCopies(Number.NaN)).toBe(1);
+    expect(clampCopies('abc')).toBe(1);
+    expect(clampCopies(0)).toBe(1);
+    expect(clampCopies(-5)).toBe(1);
+    expect(clampCopies(2.6)).toBe(3);
+    expect(clampCopies('3')).toBe(3);
+    expect(clampCopies(999)).toBe(MAX_COPIES);
+    expect(normalizeLayoutSettings({ copies: 0 }).copies).toBe(1);
+    expect(normalizeLayoutSettings({ copies: 99 }).copies).toBe(MAX_COPIES);
+    expect(normalizeLayoutSettings({}).copies).toBe(1);
+  });
+
+  it('份数不影响排版几何（页面数与槽位不变）', () => {
+    const one = buildLayout(ITEMS(5), { perPage: 2, copies: 1 });
+    const three = buildLayout(ITEMS(5), { perPage: 2, copies: 3 });
+    expect(three.pageCount).toBe(one.pageCount);
+    expect(three.pages.map((p) => p.slots.length)).toEqual(one.pages.map((p) => p.slots.length));
+    expect(three.pages[0]!.slots[0]).toEqual(one.pages[0]!.slots[0]);
   });
 });

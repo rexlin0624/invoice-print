@@ -1,5 +1,5 @@
 import type { LayoutSettings, Margin, Orientation, PerPage } from '@invoice-tool/core';
-import { OFFSET_LIMIT_MM, clampOffsetMm } from '@invoice-tool/core';
+import { MAX_COPIES, OFFSET_LIMIT_MM, clampOffsetMm } from '@invoice-tool/core';
 import { useEffect, useState } from 'react';
 
 import { buildCalibrationPdf } from '../lib/calib';
@@ -142,6 +142,27 @@ export function Drawer() {
                   </option>
                 ))}
               </select>
+            </Row>
+            <Row label="打印份数" hint="整版打几份：每份都是一套完整、顺序一致的票">
+              <div className="seg" role="group" aria-label="打印份数">
+                <button
+                  type="button"
+                  aria-label="减少一份"
+                  disabled={state.settings.copies <= 1}
+                  onClick={() => set({ copies: state.settings.copies - 1 })}
+                >
+                  −
+                </button>
+                <span className="seg-value">{state.settings.copies}</span>
+                <button
+                  type="button"
+                  aria-label="增加一份"
+                  disabled={state.settings.copies >= MAX_COPIES}
+                  onClick={() => set({ copies: state.settings.copies + 1 })}
+                >
+                  +
+                </button>
+              </div>
             </Row>
             <Row label="页边距">
               <div className="seg" role="group" aria-label="页边距">

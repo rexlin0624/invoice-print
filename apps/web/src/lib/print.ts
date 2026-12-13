@@ -14,13 +14,14 @@
 
 import type { Invoice, LayoutSpec, Slot } from '@invoice-tool/core';
 import {
+  clampCopies,
   guardFormula,
   guardLongDigits,
   INVOICE_KIND_LABEL,
   invoiceTotal,
   signedAmount,
 } from '@invoice-tool/core';
-import type { PDFPage } from 'pdf-lib';
+import type { PDFEmbeddedPage, PDFImage, PDFPage } from 'pdf-lib';
 import {
   PDFDocument,
   StandardFonts,
@@ -52,6 +53,13 @@ export interface ComposeOptions {
   blackWhite: boolean;
   /** 栅格化分辨率，默认 200 */
   dpi?: number;
+  /**
+   * 整版打印几份（1 = 只打一份）。
+   *
+   * **整份页面重复**，不是单张票重复 —— 一页 2 张、共 3 页、2 份 = 6 页，
+   * 每份都是一套完整且顺序一致的票。缺省 1，越界由 `MAX_COPIES` 夹住。
+   */
+  copies?: number;
   /** 逐步进度（栅格化比较慢，需要给用户反馈） */
   onProgress?: (done: number, total: number) => void;
 }
@@ -83,7 +91,36 @@ function flipY(pageHeight: number, slotY: number, slotH: number): number {
 }
 
 /**
- * 把源 PDF 的某一页铺进槽位（矢量）。
+ * 把源 PDF 的某一页嵌进输出文档（**每个源页只嵌一次**）。
+ *
+ * 为什么要单独拆出来：多份打印时同一页要画 N 次。每次 `embedPage` 都会在输出里
+ * 复制一份页面内容 —— 3 份就是 3 倍体积，还顺带把 `PDFDocument.load` 重跑 N 遍。
+ * 所以缓存的是**嵌入后的页对象**，画 N 次只是引用同一份 XObject。
+ */
+async function embedSourcePage(
+  out: PDFDocument,
+  source: Uint8Array,
+  pageIndex: number,
+): Promise<PDFEmbeddedPage | undefined> {
+  let src: PDFDocument;
+  try {
+    src = await PDFDocument.load(source, { ignoreEncryption: true, updateMetadata: false });
+  } catch (err) {
+    // 嵌不进去就退回信息卡（卡片是 canvas 画的，一定能出图）
+    console.warn('[print] 内嵌源页面失败，改用信息卡：', err);
+    return undefined;
+  }
+
+  const first = src.getPages()[pageIndex] ?? src.getPages()[0];
+  if (!first) {
+    console.warn('[print] 源 PDF 没有页面');
+    return undefined;
+  }
+  return out.embedPage(first);
+}
+
+/**
+ * 把已嵌入的源页面铺进槽位（矢量）。
  *
  * 旋转 90° 的推导：pdf-lib 的 rotate 是绕 (x, y) 逆时针旋转；内容本地占 (w,h)，
  * 旋转后包围盒是 x∈[-h,0]、y∈[0,w]。要让它落在 x∈[L,L+h]、y∈[B,B+w]，
@@ -93,33 +130,15 @@ function flipY(pageHeight: number, slotY: number, slotH: number): number {
  * 再让源页面的 (box.x, box.y) 正好落在内容区左上角，最后用裁剪路径只露出内容区。
  * 这样「裁掉白边」仍然是矢量的，不必栅格化。
  */
-async function drawEmbedded(
-  out: PDFDocument,
+function drawEmbedded(
   page: PDFPage,
-  source: Uint8Array,
-  pageIndex: number,
+  embedded: PDFEmbeddedPage,
   slot: Slot,
   pageHeight: number,
   srcWidth: number,
   srcHeight: number,
   box?: { x: number; y: number; w: number; h: number },
-): Promise<boolean> {
-  let src: PDFDocument;
-  try {
-    src = await PDFDocument.load(source, { ignoreEncryption: true, updateMetadata: false });
-  } catch (err) {
-    // 嵌不进去就退回信息卡（卡片是 canvas 画的，一定能出图）
-    console.warn('[print] 内嵌源页面失败，改用信息卡：', err);
-    return false;
-  }
-
-  const first = src.getPages()[pageIndex] ?? src.getPages()[0];
-  if (!first) {
-    console.warn('[print] 源 PDF 没有页面');
-    return false;
-  }
-
-  const embedded = await out.embedPage(first);
+): void {
   const bottom = flipY(pageHeight, slot.contentY, slot.contentH);
 
   if (box) {
@@ -145,7 +164,7 @@ async function drawEmbedded(
       height: srcHeight * s,
     });
     page.pushOperators(popGraphicsState());
-    return true;
+    return;
   }
 
   if (slot.rotation === 90) {
@@ -164,19 +183,15 @@ async function drawEmbedded(
       height: slot.contentH,
     });
   }
-
-  return true;
 }
 
-/** 栅格化一张票的某一页，并按槽位画上去 */
-async function drawRaster(
+/** 栅格化一张票的某一页并嵌入（**每个源页只做一次**，多份打印共用同一张图） */
+async function rasterImageFor(
   out: PDFDocument,
-  page: PDFPage,
   item: IntakeItem,
   slot: Slot,
-  pageHeight: number,
   options: ComposeOptions,
-): Promise<boolean> {
+): Promise<PDFImage | undefined> {
   const pageIndex = sourcePage(item, slot.page);
   const box = item.crop ?? undefined;
   const raster =
@@ -187,17 +202,20 @@ async function drawRaster(
           blackWhite: options.blackWhite,
           ...(box ? { box } : {}),
         });
-  if (!raster) return false;
+  if (!raster) return undefined;
+  return raster.mime === 'image/png'
+    ? out.embedPng(raster.bytes)
+    : out.embedJpg(raster.bytes);
+}
 
-  const image =
-    raster.mime === 'image/png' ? await out.embedPng(raster.bytes) : await out.embedJpg(raster.bytes);
+/** 把已嵌入的位图铺进槽位 */
+function drawRasterImage(page: PDFPage, image: PDFImage, slot: Slot, pageHeight: number): void {
   page.drawImage(image, {
     x: slot.contentX,
     y: flipY(pageHeight, slot.contentY, slot.contentH),
     width: slot.contentW,
     height: slot.contentH,
   });
-  return true;
 }
 
 export async function composePrintPdf(
@@ -215,81 +233,143 @@ export async function composePrintPdf(
   const byId = new Map(items.map((it) => [it.id, it]));
   const font = await out.embedFont(StandardFonts.Helvetica);
 
+  /**
+   * 整版份数。**整份页面重复**，不是单张票重复（见 `ComposeOptions.copies`）。
+   * 走内核的 `clampCopies`：`Math.max(1, Math.min(N, Math.round(NaN)))` 是 NaN，
+   * 循环一次都不跑 —— pdf-lib 的 `save()` 会补一张空白 A4，症状是「打出来一张白纸」。
+   */
+  const copies = clampCopies(options.copies);
+
+  /**
+   * 嵌入缓存：源页 / 位图各一份。
+   *
+   * 只在**一次合成内部**有效（对象属于这份 `out`），所以不用模块级缓存。
+   * 有它，第 2..N 份几乎是免费的，输出体积也不会随份数翻倍。
+   */
+  const embeddedPages = new Map<string, Promise<PDFEmbeddedPage | undefined>>();
+  const embeddedImages = new Map<string, Promise<PDFImage | undefined>>();
+  const embeddedCards = new Map<string, Promise<PDFImage>>();
+
   const slots = spec.pages.reduce((n, p) => n + p.slots.length, 0);
+  const totalSlots = slots * copies;
   let done = 0;
-  // 同一个源页在多页票里只出现一次，但槽位可能重复引用（理论上不会），这里按张计数
   const rasterizeAll = options.rasterCompat || options.blackWhite;
 
-  for (const pageSpec of spec.pages) {
-    const page = out.addPage([pageSpec.width, pageSpec.height]);
+  for (let copy = 0; copy < copies; copy++) {
+    for (const pageSpec of spec.pages) {
+      const page = out.addPage([pageSpec.width, pageSpec.height]);
 
-    for (const slot of pageSpec.slots) {
-      const item = byId.get(slot.id);
-      if (!item) continue;
-
-      let drawn = false;
-      if (item.embeddable && item.data.byteLength > 0) {
-        if (item.visual === 'image' || rasterizeAll) {
-          drawn = await drawRaster(out, page, item, slot, pageSpec.height, options);
-        } else {
-          drawn = await drawEmbedded(
-            out,
-            page,
-            item.data,
-            sourcePage(item, slot.page),
-            slot,
-            pageSpec.height,
-            item.width,
-            item.height,
-            item.crop ?? undefined,
-          );
+      for (const slot of pageSpec.slots) {
+        const item = byId.get(slot.id);
+        if (!item) {
+          // 槽位指向一张已经不在 items 里的票（理论上不会）：照样计数，
+          // 否则进度条永远差最后一格
+          done += 1;
+          options.onProgress?.(done, totalSlots);
+          continue;
         }
+
+        const pageIndex = sourcePage(item, slot.page);
+        let drawn = false;
+        if (item.embeddable && item.data.byteLength > 0) {
+          if (item.visual === 'image' || rasterizeAll) {
+            const box = item.crop ?? undefined;
+            const key = [
+              'i',
+              item.id,
+              pageIndex,
+              options.blackWhite ? 'bw' : 'color',
+              String(options.dpi ?? 200),
+              box ? `${box.x},${box.y},${box.w},${box.h}` : 'full',
+            ].join('#');
+            let task = embeddedImages.get(key);
+            if (!task) {
+              task = rasterImageFor(out, item, slot, options);
+              embeddedImages.set(key, task);
+            }
+            const image = await task;
+            if (image) {
+              drawRasterImage(page, image, slot, pageSpec.height);
+              drawn = true;
+            }
+          } else {
+            const key = `p#${item.id}#${pageIndex}`;
+            let task = embeddedPages.get(key);
+            if (!task) {
+              task = embedSourcePage(out, item.data, pageIndex);
+              embeddedPages.set(key, task);
+            }
+            const embedded = await task;
+            if (embedded) {
+              drawEmbedded(
+                page,
+                embedded,
+                slot,
+                pageSpec.height,
+                item.width,
+                item.height,
+                item.crop ?? undefined,
+              );
+              drawn = true;
+            }
+          }
+        }
+
+        if (!drawn) {
+          // 走信息卡。这是**降级**，不是正常路径 —— 必须记下来给 UI 复述一遍。
+          // 早先这里静默画卡：用户拿到的纸上是一张只有号码/金额的小卡片，
+          // 直到贴票时才发现「这不是发票」。
+          const reason = fallbackReasonOf(item) ?? 'embed-failed';
+          fallbackById.set(item.id, {
+            id: item.id,
+            fileName: item.invoice.fileName,
+            reason,
+          });
+          // 信息卡也要缓存：否则 N 份就 embedPng N 次，一张卡片 PNG 能让体积翻 N 倍
+          const cardKey = `${item.id}@${Math.round(slot.contentW)}x${Math.round(slot.contentH)}`;
+          let cardTask = embeddedCards.get(cardKey);
+          if (!cardTask) {
+            cardTask = cardFor(item, slot).then((card) => out.embedPng(card.png));
+            embeddedCards.set(cardKey, cardTask);
+          }
+          const png = await cardTask;
+          page.drawImage(png, {
+            x: slot.contentX,
+            y: flipY(pageSpec.height, slot.contentY, slot.contentH),
+            width: slot.contentW,
+            height: slot.contentH,
+          });
+        }
+
+        if (options.cutLines) {
+          page.drawRectangle({
+            x: slot.x,
+            y: flipY(pageSpec.height, slot.y, slot.h),
+            width: slot.w,
+            height: slot.h,
+            borderColor: rgb(0.72, 0.75, 0.79),
+            borderWidth: 0.5,
+            borderDashArray: [3, 3],
+          });
+        }
+
+        // 进度按**槽位**走，降级成信息卡的槽位也算 —— 早先只在可嵌入的分支里 +1，
+        // 一批全是 OFD/XML 的票会让进度条永远停在 0/N。
         done += 1;
-        options.onProgress?.(done, slots);
+        options.onProgress?.(done, totalSlots);
       }
 
-      if (!drawn) {
-        // 走信息卡。这是**降级**，不是正常路径 —— 必须记下来给 UI 复述一遍。
-        // 早先这里静默画卡：用户拿到的纸上是一张只有号码/金额的小卡片，
-        // 直到贴票时才发现「这不是发票」。
-        const reason = fallbackReasonOf(item) ?? 'embed-failed';
-        fallbackById.set(item.id, {
-          id: item.id,
-          fileName: item.invoice.fileName,
-          reason,
-        });
-        const card = await cardFor(item, slot);
-        const png = await out.embedPng(card.png);
-        page.drawImage(png, {
-          x: slot.contentX,
-          y: flipY(pageSpec.height, slot.contentY, slot.contentH),
-          width: slot.contentW,
-          height: slot.contentH,
+      if (options.pageNumbers) {
+        // 页码按**每一份内部**编号：每份都是一套完整的 1..N，方便按份对账
+        const label = `${pageSpec.index + 1} / ${spec.pageCount}`;
+        page.drawText(label, {
+          x: (pageSpec.width - font.widthOfTextAtSize(label, 9)) / 2,
+          y: 18,
+          size: 9,
+          font,
+          color: rgb(0.55, 0.58, 0.62),
         });
       }
-
-      if (options.cutLines) {
-        page.drawRectangle({
-          x: slot.x,
-          y: flipY(pageSpec.height, slot.y, slot.h),
-          width: slot.w,
-          height: slot.h,
-          borderColor: rgb(0.72, 0.75, 0.79),
-          borderWidth: 0.5,
-          borderDashArray: [3, 3],
-        });
-      }
-    }
-
-    if (options.pageNumbers) {
-      const label = `${pageSpec.index + 1} / ${spec.pageCount}`;
-      page.drawText(label, {
-        x: (pageSpec.width - font.widthOfTextAtSize(label, 9)) / 2,
-        y: 18,
-        size: 9,
-        font,
-        color: rgb(0.55, 0.58, 0.62),
-      });
     }
   }
 
@@ -302,7 +382,7 @@ export async function composePrintPdf(
   }
 
   const bytes = await out.save();
-  return { bytes, pageCount: spec.pageCount, fallbacks };
+  return { bytes, pageCount: out.getPageCount(), fallbacks };
 }
 
 /**

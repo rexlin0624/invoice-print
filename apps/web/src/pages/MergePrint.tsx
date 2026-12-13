@@ -233,6 +233,8 @@ export function MergePrint() {
         pageNumbers: state.settings.pageNumbers,
         rasterCompat: state.settings.rasterCompat,
         blackWhite: state.settings.blackWhite,
+        // 份数是**整版**重复：一页 2 张、3 页、2 份 = 6 页，不是每页塞 4 张
+        copies: state.settings.copies,
         onProgress: rasterized
           ? (done, total) => setProgress(`正在转成图片 ${done}/${total} 页…`)
           : undefined,
@@ -412,6 +414,9 @@ export function MergePrint() {
           <span className="paper-hint">
             A4 · {spec.orientation === 'portrait' ? '竖向' : '横向'}
             {state.settings.orientation === 'auto' ? '（自动）' : ''} · 共 {spec.pageCount} 页
+            {state.settings.copies > 1
+              ? ` × ${state.settings.copies} 份 = ${spec.pageCount * state.settings.copies} 页`
+              : ''}
             {state.settings.blackWhite ? ' · 黑白' : ''}
             {cropHint}
           </span>
@@ -441,7 +446,11 @@ export function MergePrint() {
             onClick={() => void compose('print')}
           >
             <PrinterIcon />
-            {composing ? '生成中…' : everPrinted ? '再次打印' : `打印 ${spec.pageCount} 页`}
+            {composing
+              ? '生成中…'
+              : everPrinted
+                ? '再次打印'
+                : `打印 ${spec.pageCount * state.settings.copies} 页`}
           </button>
         </div>
 

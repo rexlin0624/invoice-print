@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LibraryRecord } from './library';
 import {
   BACKUP_NAME,
+  backupFileName,
   backupJson,
   missingFrom,
   parseBackup,
@@ -168,5 +169,38 @@ describe('恢复', () => {
     const backup = parseBackup(backupJson([record('a')]))!;
     expect(await restoreFromBackup(backup)).toBe(0);
     expect(remember).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * 导出 / 导入是**网页版唯一的数据出路**：库在 IndexedDB 里，
+ * 清一次浏览数据就没了。所以这条链路必须钉住。
+ */
+describe('导出 / 导入（网页版手动备份）', () => {
+  it('导出的内容能原样导回来（状态、时间戳、字段都在）', () => {
+    const text = backupJson([record('a'), record('b', 'printed')], 1_700_000_002_000);
+    const backup = parseBackup(text)!;
+    expect(backup.records.map((r) => r.sha256)).toEqual(['a', 'b']);
+    expect(backup.records[0]!.mark).toBe('reimbursed');
+    expect(backup.records[1]!.mark).toBe('printed');
+    expect(backup.records[0]!.invoice.total).toBe(1234);
+  });
+
+  it('导出的 JSON **不带 BOM**（JSON.parse 不认 BOM，加了就再也导不回来）', () => {
+    const text = backupJson([record('a')], 1);
+    expect(text.charCodeAt(0)).not.toBe(0xfeff);
+    expect(() => JSON.parse(text)).not.toThrow();
+  });
+
+  it('文件名带日期，导多份不会互相覆盖', () => {
+    const noon = new Date(2026, 11, 13, 12, 0, 0).getTime();
+    expect(backupFileName(noon)).toBe('已报销库备份-2026-12-13.json');
+  });
+
+  it('被改坏的文件当「没有备份」，不抛也不部分恢复', () => {
+    expect(parseBackup('')).toBeUndefined();
+    expect(parseBackup('{"version":1}')).toBeUndefined();
+    expect(parseBackup('{"records":[{"sha256":"a"}]}')).toBeUndefined();
+    expect(parseBackup('\ufeff' + backupJson([record('a')], 1))).toBeUndefined();
   });
 });

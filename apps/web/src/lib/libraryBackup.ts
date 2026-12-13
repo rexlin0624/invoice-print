@@ -1,12 +1,16 @@
 /**
- * 本机库的**清单备份**：每次库变动，把「谁报过、报了多少、什么时候」写一份到应用数据目录。
+ * 本机库的**清单备份**：把「谁报过、报了多少、什么时候」写成一份 JSON。
  *
  * 为什么只备份清单、不备份原文件：
  * - 原文件动辄几百 MB，每次变动重写一遍不现实；
  * - 真正**丢了找不回来**的是「这张票我报过了」这个事实 —— 原文件用户手上还有。
  *
- * 为什么需要它：桌面版的库在 webview 里（IndexedDB），用户清一次浏览数据就没了；
- * 备份文件在数据目录（帮助里能打开），不受影响。
+ * 两条落地路径，格式完全相同（`Backup`）：
+ * - **桌面版**：每次库变动自动写进应用数据目录（`pushBackup`），不受「清浏览数据」影响；
+ * - **网页版**：没有数据目录可写，所以给一对**手动**的「导出 / 导入」按钮。
+ *   这不是可选项 —— 网页版的库就在 IndexedDB 里，用户清一次浏览数据就没了，
+ *   没有导出过就真的找不回来。
+ *
  * 库页会自己发现「备份里有、库里没有」，那时才给一个「从备份恢复」（有情况才出现）。
  *
  * 注意：清空本机库**不会**删掉备份 —— 备份就是保险，不该被一次误操作带走。
@@ -66,6 +70,20 @@ function recordOf(record: LibraryRecord): BackupRecord {
 export function backupJson(records: readonly LibraryRecord[], at = Date.now()): string {
   const backup: Backup = { version: BACKUP_VERSION, at, records: records.map(recordOf) };
   return JSON.stringify(backup);
+}
+
+/**
+ * 导出的文件名：带日期，导多份时不会互相覆盖。
+ *
+ * 中文文件名是安全的：网页版走浏览器下载（文件名在 `download` 属性里），
+ * 桌面版走系统保存对话框。两处都能正确处理。
+ */
+export function backupFileName(at = Date.now()): string {
+  // 时间戳可能是脏的（调用方传错、测试传 NaN）：`new Date(NaN)` 的年份是 NaN，
+  // 会拼出「已报销库备份-NaN-NaN-NaN.json」。坏时间就落到 1970，看得见、也不会撞名。
+  const d = new Date(Number.isFinite(at) ? at : 0);
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `已报销库备份-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.json`;
 }
 
 /** 备份文件是**数据**不是代码：坏了就当没有，绝不抛。 */

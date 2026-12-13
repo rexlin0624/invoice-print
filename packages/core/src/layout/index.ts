@@ -53,6 +53,14 @@ export interface LayoutSettings {
   /** 黑白打印（栅格化 + 阈值化），省墨、也更容易被老打印机吃下去 */
   blackWhite: boolean;
   /**
+   * 打印份数：**整版打几份**，不是「每张票重复几次」。
+   *
+   * 两者在「一页 2 张、共 3 页」时差得很远：整版 2 份 = 6 页（每份都是一套完整、
+   * 顺序一致的票）；单张重复 2 份 = 版面全变（一页 4 个槽位）。
+   * 报销要的是前者 —— 交两份材料，每份都能按顺序对得上。
+   */
+  copies: number;
+  /**
    * 打印偏移（mm，正值 = 往右 / 往下）。
    *
    * 为什么需要它：打印机的实际成像区常常与纸边有几毫米的差，纸的走位也会偏；
@@ -65,6 +73,21 @@ export interface LayoutSettings {
 
 /** 校准偏移的上限（mm）。超过这个数说明不是校准问题，是选错纸型了 */
 export const OFFSET_LIMIT_MM = 20;
+
+/**
+ * 打印份数的上限。
+ *
+ * 不是「机器扛不住」，而是**手滑**：把 3 打成 30 会老老实实打印 30 份，
+ * 而打印这件事没有撤销。20 份已经远超正常报销需求（正本 + 副本 + 存档）。
+ */
+export const MAX_COPIES = 20;
+
+/** 份数归一化：整数、1–`MAX_COPIES`。非数字一律回 1，绝不让脏值变成「打 0 份」 */
+export function clampCopies(value: unknown): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n)) return 1;
+  return Math.max(1, Math.min(MAX_COPIES, Math.round(n)));
+}
 
 /** 偏移归一化：非数字/越界一律夹到合法范围，绝不让脏设置把票推出纸外 */
 export function clampOffsetMm(value: unknown): number {
@@ -87,6 +110,7 @@ export const DEFAULT_LAYOUT_SETTINGS: LayoutSettings = {
   rasterCompat: false,
   cropWhitespace: false,
   blackWhite: false,
+  copies: 1,
   offsetXMm: 0,
   offsetYMm: 0,
 };
@@ -132,6 +156,7 @@ export function normalizeLayoutSettings(raw: unknown): LayoutSettings {
     rasterCompat: flag(source.rasterCompat, d.rasterCompat),
     cropWhitespace: flag(source.cropWhitespace, d.cropWhitespace),
     blackWhite: flag(source.blackWhite, d.blackWhite),
+    copies: clampCopies(source.copies ?? d.copies),
     offsetXMm: clampOffsetMm(source.offsetXMm),
     offsetYMm: clampOffsetMm(source.offsetYMm),
   };

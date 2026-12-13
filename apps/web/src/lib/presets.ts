@@ -83,6 +83,7 @@ export function describePreset(settings: LayoutSettings): string {
     settings.orientation === 'auto' ? '自动方向' : settings.orientation === 'portrait' ? '竖向' : '横向';
   const margin = { narrow: '窄边距', normal: '标准边距', wide: '宽边距' }[settings.margin];
   const extras = [
+    settings.copies > 1 ? `${settings.copies} 份` : '',
     settings.allowRotation ? '允许旋转' : '',
     settings.cutLines ? '裁切线' : '',
     settings.pageNumbers ? '页码' : '',

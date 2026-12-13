@@ -9,7 +9,14 @@ import {
   updateInvoiceFields,
 } from '../lib/library';
 import { saveBytes, saveText } from '../lib/save';
-import { pushBackup } from '../lib/libraryBackup';
+import {
+  backupFileName,
+  backupJson,
+  missingFrom,
+  parseBackup,
+  pushBackup,
+  restoreFromBackup,
+} from '../lib/libraryBackup';
 import { formatBytes, money } from '../lib/format';
 import { CorrectDialog } from '../components/CorrectDialog';
 import { useIntake } from '../state/useIntake';
@@ -17,7 +24,7 @@ import { useLibrary, useLibraryLoad } from '../state/useLibrary';
 import { useLibraryBackup } from '../state/useLibraryBackup';
 import { useStore } from '../state/store';
 import { applyCorrection, buildExportTable, invoiceTotal, tableToCsv } from '@invoice-tool/core';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 
 function dayOf(ms: number): string {
   const d = new Date(ms);
@@ -40,6 +47,9 @@ export function Library() {
   const [confirmClear, setConfirmClear] = useState(false);
   /** 正在校正的库记录（弹窗开着时非空） */
   const [editing, setEditing] = useState<LibraryRecord | null>(null);
+  /** 备份文件的隐藏 input：按钮只负责把它点开 */
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [importing, setImporting] = useState(false);
 
   const months = useMemo(() => {
     const set = new Set<string>();
@@ -151,6 +161,82 @@ export function Library() {
     }
     await intakeFromBytes(entries);
     dispatch({ type: 'view', view: 'merge' });
+  };
+
+  /**
+   * 导出整库清单（**不含原文件**）。
+   *
+   * 网页版清一次浏览数据，库就没了 —— 这是唯一的自救手段。
+   * 刻意**不加 BOM**：`JSON.parse` 不认 BOM，加了以后导回来会直接失败。
+   */
+  const exportBackup = async (): Promise<void> => {
+    const at = Date.now();
+    try {
+      await saveText(backupJson(records, at), backupFileName(at), {
+        bom: false,
+        mime: 'application/json;charset=utf-8',
+        filter: 'json',
+      });
+      dispatch({
+        type: 'toast',
+        toast: { text: `已导出 ${records.length} 条记录的清单（不含原文件）`, actions: [] },
+      });
+    } catch (err) {
+      window.alert(`导出失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  /**
+   * 从备份文件恢复：**只补库里没有的**，已有的不动。
+   *
+   * 恢复是「加」不是「覆盖」，所以这里不要求二次确认之外的额外确认；
+   * 但必须说清楚一件事：原文件字节不在备份里，恢复出来的记录不能「再打一份」。
+   */
+  const importBackup = async (file: File): Promise<void> => {
+    /**
+     * 先看体积再读。`parseBackup` 的 20 万条上限是在 `JSON.parse` **之后**判的，
+     * 而 `file.text()` 已经把整份读进内存了 —— 选错文件（比如一个几百 MB 的日志）
+     * 会把标签页撑爆。正常备份是几十 KB，64 MB 只是挡「明显不是备份」的东西。
+     */
+    if (file.size > 64 * 1024 * 1024) {
+      window.alert('这个文件太大了，不像是本工具导出的备份（正常只有几十 KB）。库里没有任何改动。');
+      if (fileRef.current) fileRef.current.value = '';
+      return;
+    }
+    setImporting(true);
+    try {
+      const parsed = parseBackup(await file.text());
+      if (!parsed) {
+        window.alert('这个文件读不出备份（可能不是本工具导出的，或者内容被改坏了）。库里没有任何改动。');
+        return;
+      }
+      const missing = missingFrom(records, parsed);
+      if (missing.length === 0) {
+        dispatch({
+          type: 'toast',
+          toast: { text: '备份里的记录都已经在库里了，没有需要恢复的。', actions: [] },
+        });
+        return;
+      }
+      const ok = window.confirm(
+        `备份里共 ${parsed.records.length} 条，其中 ${missing.length} 条不在当前库里。\n\n` +
+          '恢复只补库里没有的，已有记录不会被覆盖。\n' +
+          '原文件不在备份里 —— 恢复出来的记录可以查、可以标记，但不能「再打一份」。',
+      );
+      if (!ok) return;
+      const count = await restoreFromBackup(parsed);
+      void pushBackup();
+      dispatch({
+        type: 'toast',
+        toast: { text: `从备份文件恢复了 ${count} 条记录。`, actions: [] },
+      });
+    } catch (err) {
+      window.alert(`导入失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setImporting(false);
+      // 清掉选中值，否则同一个文件改完再选一次不会触发 change
+      if (fileRef.current) fileRef.current.value = '';
+    }
   };
 
   return (
@@ -335,6 +421,43 @@ export function Library() {
             </table>
           </section>
         )}
+
+        <section className="card">
+          <h2>备份与恢复</h2>
+          <p className="muted">
+            库存在这台电脑的浏览器里，<b>清一次浏览数据就没了</b>。导出的是一份清单
+            （谁报过、报了多少、什么时候），不含发票原文件；换电脑或清过数据之后导回来，
+            记录与报销状态都还在。
+          </p>
+          <div className="row-inline">
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={records.length === 0}
+              onClick={() => void exportBackup()}
+            >
+              导出备份文件
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={importing}
+              onClick={() => fileRef.current?.click()}
+            >
+              {importing ? '读取中…' : '从备份文件恢复'}
+            </button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept=".json,application/json"
+              hidden
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void importBackup(file);
+              }}
+            />
+          </div>
+        </section>
 
         {records.length > 0 && (
           <section className="card">

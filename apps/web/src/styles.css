@@ -456,6 +456,17 @@ button { font: inherit; color: inherit; }
   color: #fff;
   font-weight: 600;
 }
+/* 分段控件里的纯数值（打印份数）：夹在两个按钮中间，不是可点的选项 */
+.seg .seg-value {
+  padding: 6px 12px;
+  min-width: 38px;
+  text-align: center;
+  background: var(--surface);
+  border-left: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.seg button:disabled { color: var(--muted); cursor: not-allowed; }
 
 .paper-hint {
   color: var(--muted);

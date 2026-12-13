@@ -180,6 +180,221 @@ function partyOf(label: string): 'buyer' | 'seller' | undefined {
   return undefined;
 }
 
+/** 购销方的四个字段 —— 交叉校验只在这四个之间做 */
+type PartyField = 'buyerName' | 'sellerName' | 'buyerTaxId' | 'sellerTaxId';
+const PARTY_FIELDS: readonly PartyField[] = ['buyerName', 'sellerName', 'buyerTaxId', 'sellerTaxId'];
+
+/** 字段属于名称行还是税号行 —— 兜底分界要按组取，不能串 */
+function kindOf(field: PartyField): PartyKind {
+  return field === 'buyerTaxId' || field === 'sellerTaxId' ? 'tax' : 'name';
+}
+
+/**
+ * 购销方两栏的**分界线**（x，pt）。
+ *
+ * 国家票面标准是左右分栏：购买方在左、销售方在右。以前判左右只靠「页宽的一半」，
+ * 那是个**跟版式无关的常数** —— 实测数电票左栏从 32.67pt 起、右栏从 317.55pt 起，
+ * 页宽 595.28 的一半是 297.6，右栏起点离它还有 20pt；换个纸型或边距就全错。
+ *
+ * 这里改成**由锚点自己推**：同一视觉行上两个同类锚点的中点，就是这一行的分界。
+ * 分界跟着表头走，版式变了它跟着变；某一行的分界还能给**缺了一栏**的行兜底
+ * （名称只认出一个时，用税号那一行的分界判它属于哪一栏）。
+ */
+interface PartyColumns {
+  /** 行 → 分界 x（该行有**两个及以上同类**锚点时才推得出来） */
+  rows: Map<TextLine, number>;
+  /** 页 → 兜底分界 x（该页**名称行**推出来的） */
+  namePages: Map<number, number>;
+  /** 页 → 兜底分界 x（该页**税号行**推出来的） */
+  taxPages: Map<number, number>;
+}
+
+/** 锚点属于哪一组：名称行与税号行各自成栏，兜底分界不能互相乱用 */
+type PartyKind = 'name' | 'tax';
+
+function partyColumns(
+  nameHits: readonly LabelHit[],
+  taxHits: readonly LabelHit[],
+): PartyColumns {
+  const rows = new Map<TextLine, number>();
+  const namePages = new Map<number, number>();
+  const taxPages = new Map<number, number>();
+
+  /**
+   * ⚠️ 同一行必须有**两个同类**锚点（两个「名称：」，或两个税号标签）才算一条左右分栏。
+   *
+   * 竖版 / 单栏票的每一行是「销货方名称：xxx　纳税人识别号：xxx」——
+   * 名称与税号挤在同一行，那不是两栏，是「标签 + 值」。把它当两栏会推出一条
+   * 穿过行中间的分界，于是每行都被判成「标签在左、值在右」，凭空冒出
+   * 「购销方读串了」。所以 name 与 tax **分开算**，绝不混在一行里取中点。
+   */
+  const scan = (group: readonly LabelHit[], pages: Map<number, number>): void => {
+    const byLine = new Map<TextLine, LabelHit[]>();
+    for (const hit of group) {
+      if (!hit.line || !hit.page) continue;
+      const list = byLine.get(hit.line) ?? [];
+      list.push(hit);
+      byLine.set(hit.line, list);
+    }
+
+    for (const [line, list] of byLine) {
+      if (list.length < 2) continue;
+      // 坐标可能是 NaN/Infinity（坏文字层、OCR 的异常框）——
+      // 一个 NaN 就能把 Math.min 整条污染成 NaN，而 `x < NaN` 恒为 false，
+      // 整页会被悄悄判成「全在右栏」。所以先滤掉非有限值。
+      const xs = list.map((hit) => hit.token.x).filter((x) => Number.isFinite(x));
+      if (xs.length < 2) continue;
+      const min = Math.min(...xs);
+      const max = Math.max(...xs);
+      // 两个锚点同一个 x（上下堆叠）推不出左右，别硬造一条分界
+      if (!(max > min)) continue;
+      const split = (min + max) / 2;
+      rows.set(line, split);
+      const page = list[0]!.page!.index;
+      if (!pages.has(page)) pages.set(page, split);
+    }
+  };
+
+  scan(nameHits, namePages);
+  scan(taxHits, taxPages);
+  return { rows, namePages, taxPages };
+}
+
+/**
+ * 锚点落在左栏还是右栏。
+ *
+ * 优先用**本行**的分界（同一行两个同类锚点推出来的，最可信）；
+ * 本行只有它自己时，用同页别的购销方行推出来的分界（缺一栏的典型情形）。
+ * 都没有 → `undefined`，调用方退回旧办法（页宽一半 / 阅读顺序），不要硬判。
+ */
+function sideAt(
+  hit: LabelHit,
+  columns: PartyColumns,
+  kind: PartyKind,
+): 'left' | 'right' | undefined {
+  // 锚点自己坏了就别判：`NaN < split` 恒为 false，会把它悄悄算成「右栏」
+  if (!Number.isFinite(hit.token.x)) return undefined;
+
+  const same = kind === 'name' ? columns.namePages : columns.taxPages;
+  const other = kind === 'name' ? columns.taxPages : columns.namePages;
+  const page = hit.page?.index;
+  const split =
+    (hit.line ? columns.rows.get(hit.line) : undefined) ??
+    // 同类的兜底优先（名称分界与税号分界可能差很远），其次才借另一类 ——
+    // 「名称只认出一个」时正是靠税号那一行的分界，这条不能丢
+    (page !== undefined ? (same.get(page) ?? other.get(page)) : undefined);
+  if (split === undefined || !Number.isFinite(split)) return undefined;
+  return hit.token.x < split ? 'left' : 'right';
+}
+
+/**
+ * 竖版 / 单栏票：名称与税号各自成行，页面上推不出左右分界。
+ *
+ * 这时「第 1 个税号 = 购买方」只在「购买方在上」时成立；老版竖版票常常是
+ * **销货方在上**，按顺序套会把两个税号整个对调 —— 而金额、号码都对得上，
+ * 这种错不会有任何提示，只有对着票面看才发现。
+ *
+ * 名称带显式归属（销货方名称 / 购货方名称）时，按**行的先后**配对：
+ * 第 k 个名称行 ↔ 第 k 个税号行。数量对不上、同一方出现两次，就不猜。
+ */
+function pairVerticalTaxes(
+  taxHits: readonly LabelHit[],
+  explicitNameHits: readonly LabelHit[],
+  columns: PartyColumns,
+): Partial<Record<'buyerTaxId' | 'sellerTaxId', LabelHit>> | undefined {
+  if (taxHits.length < 2 || taxHits.length !== explicitNameHits.length) return undefined;
+  // 有左右分界的不是竖版，走原来的顺序（左 = 购买方）
+  if (taxHits.some((hit) => hit.line === undefined || columns.rows.has(hit.line))) return undefined;
+  // 跨页比较 y 没有意义：名称与税号必须在同一页上才谈得上「第 k 行」
+  const pageOf = taxHits[0]!.page?.index;
+  if (pageOf === undefined) return undefined;
+  if (taxHits.some((hit) => hit.page?.index !== pageOf)) return undefined;
+  if (explicitNameHits.some((hit) => hit.page?.index !== pageOf)) return undefined;
+
+  const byY = (a: LabelHit, b: LabelHit): number => a.token.y - b.token.y;
+  const names = [...explicitNameHits].sort(byY);
+  const taxes = [...taxHits].sort(byY);
+  const out: Partial<Record<'buyerTaxId' | 'sellerTaxId', LabelHit>> = {};
+  for (let i = 0; i < taxes.length; i++) {
+    const party = partyOf(names[i]!.label);
+    if (party === undefined) return undefined;
+    const field = party === 'buyer' ? 'buyerTaxId' : 'sellerTaxId';
+    if (out[field] !== undefined) return undefined;
+    out[field] = taxes[i]!;
+  }
+  return out;
+}
+
+const SIDE_LABEL = { left: '左', right: '右' } as const;
+
+/**
+ * 两条**需要坐标**的购销方交叉校验。
+ *
+ * 另两条不依赖坐标的（同名、同税号）在 `validate/index.ts`；那两条只能看见
+ * `Invoice`，看不见锚点坐标，所以做不到这两条。
+ *
+ * 两条都**只报不改**：按几何去交换字段是「拿没验证过的规则改数据」，风险大于收益；
+ * 报出来让人对着原图看一眼，代价很低。
+ */
+function partyPositionIssues(
+  chosen: Partial<Record<PartyField, LabelHit>>,
+  columns: PartyColumns,
+): Issue[] {
+  const issues: Issue[] = [];
+
+  // ① 标签与左右位置相反：票面写着「销货方」却印在左栏。
+  //    文案只说**票面**，不说「字段已按标签取值」—— 这个 issue 会在合并层
+  //    原样带进 invoice，而 XML/OFD 可能已经覆盖了字段，说字段怎么取的会自相矛盾。
+  for (const field of PARTY_FIELDS) {
+    const hit = chosen[field];
+    if (!hit) continue;
+    const declared = partyOf(hit.label);
+    if (declared === undefined) continue;
+    const side = sideAt(hit, columns, kindOf(field));
+    if (side === undefined) continue;
+    if (side === (declared === 'buyer' ? 'left' : 'right')) continue;
+    issues.push(
+      makeIssue(
+        'party-suspect',
+        'warn',
+        `票面把${declared === 'buyer' ? '购买方' : '销售方'}印在了${SIDE_LABEL[side]}栏` +
+          `（常规是${declared === 'buyer' ? '左' : '右'}栏），购销方可能标反了，请对着原图核对。`,
+        field,
+      ),
+    );
+    break; // 一条就够：两侧都反了是同一件事
+  }
+
+  // 位置反了是**根因**：再往下判「名称与税号不同栏」只会把同一处错误
+  // 复述成两三条，把真正要看的那条淹掉。
+  if (issues.length > 0) return issues;
+
+  // ② 名称与税号不在同一栏：购销方读串了的典型症状。
+  //    名称在左、税号在右（或反过来），说明其中一个被读到了隔壁栏。
+  for (const [nameField, taxField, party] of [
+    ['buyerName', 'buyerTaxId', '购买方'],
+    ['sellerName', 'sellerTaxId', '销售方'],
+  ] as const) {
+    const nameHit = chosen[nameField];
+    const taxHit = chosen[taxField];
+    if (!nameHit || !taxHit) continue;
+    const nameSide = sideAt(nameHit, columns, 'name');
+    const taxSide = sideAt(taxHit, columns, 'tax');
+    if (nameSide === undefined || taxSide === undefined || nameSide === taxSide) continue;
+    issues.push(
+      makeIssue(
+        'party-suspect',
+        'warn',
+        `${party}的名称在${SIDE_LABEL[nameSide]}栏、税号在${SIDE_LABEL[taxSide]}栏，` +
+          '购销方可能读串了，请核对。',
+        nameField,
+      ),
+    );
+  }
+
+  return issues;
+}
+
 /**
  * 「对应蓝字发票号码」「对应信息表编号」不是**本票**的号码：
  * 红字票上两者都会出现，读错就会拿原蓝票的号码去查重。
@@ -314,6 +529,17 @@ export function extractInvoiceFields(pages: readonly PageText[]): InvoiceExtract
   // ⚠️ 这里必须写成 if/else-if 两条互斥分支：曾经是「if (>=1)」+「else if (===1)」，
   // 结果只有一个「名称：」时两个分支都会跑，购买方和销售方被塞成同一个名字。
   const nameHits = collectLabelHits(pages, SELLER_BUYER_LABELS);
+  // 税号锚点要**先**收齐：它是「名称只认出一个」时唯一还能用的左右依据（见 sideAt）
+  const taxHits = collectLabelHits(pages, TAX_ID_LABELS);
+  // 底部的「单位名称：」是开票方落款，不属于购销方两栏 —— 它若和税号凑成一行，
+  // 会推出一条根本不对的分界，把后面所有「缺一栏」的判定带偏
+  const columns = partyColumns(
+    nameHits.filter((hit) => !isFooterPartyLabel(hit)),
+    taxHits,
+  );
+  /** 四个字段分别是哪个锚点给的 —— 需要坐标的两条交叉校验要用它的位置 */
+  const chosen: Partial<Record<PartyField, LabelHit>> = {};
+
   const explicitNameHits = nameHits.filter((hit) => partyOf(hit.label) !== undefined);
   if (explicitNameHits.length > 0) {
     // 标签已经写明归属（销货方/购货方），不再按版式顺序猜 —— 老版红字专票
@@ -327,6 +553,7 @@ export function extractInvoiceFields(pages: readonly PageText[]): InvoiceExtract
       fields[field] = v;
       anchors[field] = hit.token.text;
       confidence[field] = CONF.strong;
+      chosen[field] = hit;
     }
   } else {
     const genericNameHits = nameHits.filter((hit) => !isFooterPartyLabel(hit));
@@ -337,6 +564,7 @@ export function extractInvoiceFields(pages: readonly PageText[]): InvoiceExtract
         fields.buyerName = buyer;
         anchors.buyerName = first.token.text;
         confidence.buyerName = CONF.strong;
+        chosen.buyerName = first;
       }
       const second = genericNameHits[1]!;
       const seller = readPartyValue(second);
@@ -344,41 +572,51 @@ export function extractInvoiceFields(pages: readonly PageText[]): InvoiceExtract
         fields.sellerName = seller;
         anchors.sellerName = second.token.text;
         confidence.sellerName = CONF.strong;
+        chosen.sellerName = second;
       }
     } else if (genericNameHits.length === 1) {
-      // 只有一个「名称：」，归属要推断。两条依据，按可靠性排序：
-      //   ① 上下文里有「销售方」字样（单栏/竖版票常见）；
-      //   ② 位置：国家票面标准是购销方**左右分栏，购买方在左、销售方在右**
-      //      （见本文件顶部说明）。OCR 经常把「销售方」认剩一个「销」，
-      //      这时位置是唯一还站得住的信息。
+      /**
+       * 只有一个「名称：」，归属要推断。三条依据，按可靠性排序：
+       *   ① **购销方两栏的分界**（本行没有就看同页税号那一行）—— 坐标是票面自己给的；
+       *   ② 全文前 400 字里有没有「销售方」字样；
+       *   ③ 页宽右半。
+       *
+       * ① 必须排在 ② 前面：数电票右栏表头**永远**印着「销售方」，
+       * 所以 ② 在数电票上恒为真 —— 早先把它排第一，于是「只认出一个名称」的
+       * 数电票一律被判成销售方，购买方永远是空的。
+       */
       const only = genericNameHits[0]!;
       const v = readPartyValue(only);
-      const page = only.page;
+      const side = sideAt(only, columns, 'name');
       const byText = /销售方/.test(squash(fullText.slice(0, 400)));
       const byPosition =
-        page !== undefined && only.token.x + only.token.width / 2 > page.width / 2;
-      const isSeller = byText || byPosition;
+        only.page !== undefined && only.token.x + only.token.width / 2 > only.page.width / 2;
+      const isSeller = side !== undefined ? side === 'right' : byText || byPosition;
+      const how =
+        side !== undefined
+          ? '购销方两栏分界'
+          : byText
+            ? '「销售方」字样'
+            : '右半栏位置';
       if (v) {
-        if (isSeller) {
-          fields.sellerName = v;
-          anchors.sellerName = `${only.token.text}（单栏，靠${
-            byText ? '「销售方」' : '右半栏位置'
-          }判定）`;
-        } else {
-          fields.buyerName = v;
-          anchors.buyerName = `${only.token.text}（单栏，默认购买方）`;
-        }
-        confidence.sellerName = CONF.medium;
-        confidence.buyerName = CONF.medium;
+        const field = isSeller ? 'sellerName' : 'buyerName';
+        fields[field] = v;
+        anchors[field] = `${only.token.text}（单栏，按${how}判定）`;
+        confidence[field] = CONF.medium;
+        chosen[field] = only;
       }
       issues.push(
-        makeIssue('low-confidence', 'info', '票面只有一个「名称」锚点，购销方归属按上下文推断，请人工确认。', 'sellerName'),
+        makeIssue(
+          'low-confidence',
+          'info',
+          '票面只有一个「名称」锚点，购销方归属按上下文推断，请人工确认。',
+          isSeller ? 'sellerName' : 'buyerName',
+        ),
       );
     }
   }
 
   // ---- 纳税人识别号 ----
-  const taxHits = collectLabelHits(pages, TAX_ID_LABELS);
   const explicitTaxHits = taxHits.filter((hit) => partyOf(hit.label) !== undefined);
   if (explicitTaxHits.length > 0) {
     for (const hit of explicitTaxHits) {
@@ -390,25 +628,46 @@ export function extractInvoiceFields(pages: readonly PageText[]): InvoiceExtract
       fields[field] = v;
       anchors[field] = hit.token.text;
       confidence[field] = CONF.strong;
+      chosen[field] = hit;
     }
   } else {
-    if (taxHits.length >= 1) {
-      const v = readPartyValue(taxHits[0]!);
-      if (v) {
-        fields.buyerTaxId = v;
-        anchors.buyerTaxId = taxHits[0]!.token.text;
-        confidence.buyerTaxId = CONF.strong;
+    const paired = pairVerticalTaxes(taxHits, explicitNameHits, columns);
+    if (paired) {
+      // 竖版：税号跟着**它自己那一行的名称**走，不按阅读顺序猜
+      for (const field of ['buyerTaxId', 'sellerTaxId'] as const) {
+        const hit = paired[field];
+        if (!hit) continue;
+        const v = readPartyValue(hit);
+        if (!v) continue;
+        fields[field] = v;
+        anchors[field] = hit.token.text;
+        confidence[field] = CONF.strong;
+        chosen[field] = hit;
       }
-    }
-    if (taxHits.length >= 2) {
-      const v = readPartyValue(taxHits[1]!);
-      if (v) {
-        fields.sellerTaxId = v;
-        anchors.sellerTaxId = taxHits[1]!.token.text;
-        confidence.sellerTaxId = CONF.strong;
+    } else {
+      if (taxHits.length >= 1) {
+        const v = readPartyValue(taxHits[0]!);
+        if (v) {
+          fields.buyerTaxId = v;
+          anchors.buyerTaxId = taxHits[0]!.token.text;
+          confidence.buyerTaxId = CONF.strong;
+          chosen.buyerTaxId = taxHits[0]!;
+        }
+      }
+      if (taxHits.length >= 2) {
+        const v = readPartyValue(taxHits[1]!);
+        if (v) {
+          fields.sellerTaxId = v;
+          anchors.sellerTaxId = taxHits[1]!.token.text;
+          confidence.sellerTaxId = CONF.strong;
+          chosen.sellerTaxId = taxHits[1]!;
+        }
       }
     }
   }
+  // 需要坐标的两条交叉校验：只在**已经取到值**之后才判，用的是上面记下的锚点位置
+  issues.push(...partyPositionIssues(chosen, columns));
+
   if (fields.sellerTaxId === undefined && fields.invoiceNo === undefined) {
     // 兜底：全文里的 18 位统一社会信用代码（2 个 → 购买方、销售方）
     const all = matchAllSquashed(pages[0]!, /[0-9A-HJ-NPQRTUWXY]{18}/g);

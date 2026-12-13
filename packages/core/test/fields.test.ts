@@ -267,3 +267,191 @@ describe('红票：合计换行 / 无价税合计标签', () => {
     expect(fields.invoiceNo).toBeUndefined();
   });
 });
+
+/**
+ * 购销方两栏的**分界线**由锚点自己推（同一行两个锚点的中点），
+ * 不再用「页宽一半」这个跟版式无关的常数。
+ */
+describe('购销方：两栏分界由锚点推出', () => {
+  /** 数电票：左栏 x≈32.5、右栏 x≈317.4，页宽 595.28（一半是 297.6） */
+  const taxRow = (): TextToken[] => [
+    tok('统一社会信用代码/纳税人识别号：', 32.51, 133.28, 124.19),
+    tok('9131000000000011MK', 153.07, 133.28, 129.6),
+    tok('统一社会信用代码/纳税人识别号：', 317.39, 133.28, 124.19),
+    tok('9144000000000011MN', 437.95, 133.28, 129.6),
+  ];
+
+  it('只认出左栏的「名称：」时判给购买方 —— 哪怕票面写着「销售方」', () => {
+    // 关键：右栏表头「销售方」在这类票上恒存在，按「有销售方字样 → 销售方」
+    // 会把左栏的购买方也判成销售方（购买方永远为空）。
+    const tokens = [
+      tok('电子发票（普通发票）', 192.93, 41.4, 200.86),
+      tok('销售方', 480, 80, 27),
+      tok('名称：', 32.67, 103.52, 27),
+      tok('某某测试甲有限公司', 56.69, 103.52, 126),
+      ...taxRow(),
+    ];
+    const { fields, anchors } = extractInvoiceFields([buildPageText(0, PAGE_W, PAGE_H, tokens)]);
+    expect(fields.buyerName).toBe('某某测试甲有限公司');
+    expect(fields.sellerName).toBeUndefined();
+    expect(anchors.buyerName).toContain('两栏分界');
+  });
+
+  it('只认出右栏的「名称：」时仍判给销售方', () => {
+    const tokens = [
+      tok('电子发票（普通发票）', 192.93, 41.4, 200.86),
+      tok('名称：', 317.55, 103.52, 27),
+      tok('某某测试乙有限公司', 340.15, 103.52, 189),
+      ...taxRow(),
+    ];
+    const { fields } = extractInvoiceFields([buildPageText(0, PAGE_W, PAGE_H, tokens)]);
+    expect(fields.sellerName).toBe('某某测试乙有限公司');
+    expect(fields.buyerName).toBeUndefined();
+  });
+
+  it('两栏都认出来时，仍然左 = 购买方、右 = 销售方', () => {
+    const tokens = [
+      tok('电子发票（普通发票）', 192.93, 41.4, 200.86),
+      tok('名称：', 32.67, 103.52, 27),
+      tok('名称：', 317.55, 103.52, 27),
+      tok('某某测试甲有限公司', 56.69, 103.52, 126),
+      tok('某某测试乙有限公司', 340.15, 103.52, 189),
+      ...taxRow(),
+    ];
+    const { fields } = extractInvoiceFields([buildPageText(0, PAGE_W, PAGE_H, tokens)]);
+    expect(fields.buyerName).toBe('某某测试甲有限公司');
+    expect(fields.sellerName).toBe('某某测试乙有限公司');
+  });
+});
+
+/**
+ * 两条需要坐标的交叉校验（另两条不依赖坐标的在 validate）。
+ * 都**只报不改** —— 按几何交换字段是拿没验证过的规则改数据。
+ */
+describe('购销方：需要坐标的两条交叉校验', () => {
+  it('「销货方」印在左栏、「购货方」印在右栏 → 报 party-suspect，但不改字段', () => {
+    const tokens = [
+      tok('销货方名称', 32.67, 103.52, 45),
+      tok('甲公司', 80, 103.52, 36),
+      tok('购货方名称', 317.55, 103.52, 45),
+      tok('乙公司', 365, 103.52, 36),
+    ];
+    const { fields, issues } = extractInvoiceFields([buildPageText(0, PAGE_W, PAGE_H, tokens)]);
+    // 字段按**标签**取（标签比位置可靠），值不动
+    expect(fields.sellerName).toBe('甲公司');
+    expect(fields.buyerName).toBe('乙公司');
+    const hit = issues.find((i) => i.code === 'party-suspect');
+    expect(hit?.level).toBe('warn');
+    expect(hit?.message).toContain('购买方');
+    expect(hit?.message).toContain('右栏');
+  });
+
+  it('购买方的名称在左栏、税号却在右栏 → 报「可能读串了」', () => {
+    // 只认出一个税号时它会被当成购买方的（index 0），而它其实在右栏 ——
+    // 正是「购买方税号读到了隔壁」这个真实故障。
+    const tokens = [
+      tok('电子发票（普通发票）', 192.93, 41.4, 200.86),
+      tok('名称：', 32.67, 103.52, 27),
+      tok('名称：', 317.55, 103.52, 27),
+      tok('某某测试甲有限公司', 56.69, 103.52, 126),
+      tok('某某测试乙有限公司', 340.15, 103.52, 189),
+      tok('统一社会信用代码/纳税人识别号：', 317.39, 133.28, 124.19),
+      tok('9144000000000011MN', 437.95, 133.28, 129.6),
+    ];
+    const { fields, issues } = extractInvoiceFields([buildPageText(0, PAGE_W, PAGE_H, tokens)]);
+    expect(fields.buyerName).toBe('某某测试甲有限公司');
+    expect(fields.buyerTaxId).toBe('9144000000000011MN');
+    const hit = issues.find((i) => i.code === 'party-suspect');
+    expect(hit?.message).toContain('购买方');
+    expect(hit?.message).toContain('读串');
+  });
+
+  it('正常数电票不报这条（名称与税号都在左/右同一栏）', () => {
+    const tokens = [
+      tok('电子发票（普通发票）', 192.93, 41.4, 200.86),
+      tok('名称：', 32.67, 103.52, 27),
+      tok('名称：', 317.55, 103.52, 27),
+      tok('某某测试甲有限公司', 56.69, 103.52, 126),
+      tok('某某测试乙有限公司', 340.15, 103.52, 189),
+      tok('统一社会信用代码/纳税人识别号：', 32.51, 133.28, 124.19),
+      tok('9131000000000011MK', 153.07, 133.28, 129.6),
+      tok('统一社会信用代码/纳税人识别号：', 317.39, 133.28, 124.19),
+      tok('9144000000000011MN', 437.95, 133.28, 129.6),
+    ];
+    const { issues } = extractInvoiceFields([buildPageText(0, PAGE_W, PAGE_H, tokens)]);
+    expect(issues.filter((i) => i.code === 'party-suspect')).toHaveLength(0);
+  });
+});
+
+/**
+ * 对抗测试挖出来的三个坑，钉在这里。
+ */
+describe('购销方：竖版/单栏票不能凭空冒出警告', () => {
+  it('每行是「销货方名称 + 纳税人识别号」（标签+值，不是两栏）→ 一条警告都不该有', () => {
+    // 竖版票：名称与税号挤在同一行。若把这一行当「左右两栏」取中点，
+    // 就会把每一行都判成「标签在左、值在右」，凭空报「购销方读串了」。
+    const tokens = [
+      tok('销货方名称', 40, 200, 45),
+      tok('甲公司', 90, 200, 36),
+      tok('纳税人识别号：', 300, 200, 60),
+      tok('9131000000000011MK', 365, 200, 130),
+      tok('购货方名称', 40, 240, 45),
+      tok('乙公司', 90, 240, 36),
+      tok('纳税人识别号：', 300, 240, 60),
+      tok('9144000000000011MN', 365, 240, 130),
+    ];
+    const { fields, issues } = extractInvoiceFields([buildPageText(0, PAGE_W, PAGE_H, tokens)]);
+    expect(issues.filter((i) => i.code === 'party-suspect')).toHaveLength(0);
+    expect(fields.sellerName).toBe('甲公司');
+    expect(fields.buyerName).toBe('乙公司');
+    // 销货方在上：税号必须跟着**自己那一行的名称**走。
+    // 按阅读顺序取「第 1 个 = 购买方」会把两个税号整个对调，而且毫无提示。
+    expect(fields.sellerTaxId).toBe('9131000000000011MK');
+    expect(fields.buyerTaxId).toBe('9144000000000011MN');
+  });
+
+  it('购买方在上时，税号也跟着自己那一行走（配对不能把顺序弄反）', () => {
+    const tokens = [
+      tok('购货方名称', 40, 200, 45),
+      tok('乙公司', 90, 200, 36),
+      tok('纳税人识别号：', 300, 200, 60),
+      tok('9144000000000011MN', 365, 200, 130),
+      tok('销货方名称', 40, 240, 45),
+      tok('甲公司', 90, 240, 36),
+      tok('纳税人识别号：', 300, 240, 60),
+      tok('9131000000000011MK', 365, 240, 130),
+    ];
+    const { fields } = extractInvoiceFields([buildPageText(0, PAGE_W, PAGE_H, tokens)]);
+    expect(fields.buyerName).toBe('乙公司');
+    expect(fields.buyerTaxId).toBe('9144000000000011MN');
+    expect(fields.sellerTaxId).toBe('9131000000000011MK');
+  });
+
+  it('坐标是 NaN 时不污染分界（一个 NaN 就能把整页判成「全在右栏」）', () => {
+    const tokens = [
+      tok('名称：', 32.67, 103.52, 27),
+      tok('某某测试甲有限公司', 56.69, 103.52, 126),
+      tok('统一社会信用代码/纳税人识别号：', 32.51, 133.28, 124.19),
+      { text: '9131000000000011MK', x: Number.NaN, y: 133.28, width: 129.6, height: 9 },
+      tok('统一社会信用代码/纳税人识别号：', 317.39, 133.28, 124.19),
+      tok('9144000000000011MN', 437.95, 133.28, 129.6),
+    ];
+    const { fields } = extractInvoiceFields([buildPageText(0, PAGE_W, PAGE_H, tokens)]);
+    // 分界推不出来 → 退回「页宽右半」，左栏的锚点仍判购买方
+    expect(fields.buyerName).toBe('某某测试甲有限公司');
+    expect(fields.sellerName).toBeUndefined();
+  });
+
+  it('位置反了 + 名称税号不同栏同时成立时，只报一条（根因优先）', () => {
+    const tokens = [
+      tok('销货方名称', 32.67, 103.52, 45),
+      tok('甲公司', 80, 103.52, 36),
+      tok('购货方名称', 317.55, 103.52, 45),
+      tok('乙公司', 365, 103.52, 36),
+      tok('统一社会信用代码/纳税人识别号：', 317.39, 133.28, 124.19),
+      tok('9144000000000011MN', 437.95, 133.28, 129.6),
+    ];
+    const { issues } = extractInvoiceFields([buildPageText(0, PAGE_W, PAGE_H, tokens)]);
+    expect(issues.filter((i) => i.code === 'party-suspect')).toHaveLength(1);
+  });
+});
