@@ -15,8 +15,8 @@
 ## 下载与安装
 
 所有发布包都在 [Releases](https://github.com/rexlin0624/invoice-print/releases/latest)，文件名形如
-`invoice-tool_<版本>_…`。同一处还附 `SHA256SUMS.txt`：`shasum -a 256 -c SHA256SUMS.txt`
-（Windows 用 `Get-FileHash`）可以核对下载是否完整。
+`invoice-tool_<版本>_…`。每个附件名下方都印着它的 sha256，本地算一遍对一下即可：
+macOS 用 `shasum -a 256 <文件>`，Windows 用 `Get-FileHash -Algorithm SHA256`。
 
 ### Windows
 
